@@ -1,4 +1,4 @@
-/*
+ /*
   ISS SUN ADDED 22 Sep 2026 3:16 PM — live NTP sun + curved night on ISS.
   Home Field Scope — 7 in. Matches adsb_iss_weather_esp32_dev home + JOIN WIFI.
   JOIN WIFI PAGE IS COMPLETE. Do not change drawWifi / scan arrows / keyboard /
@@ -37,6 +37,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "iss_world.h"
+#include "usa_map.h"
+#include "world_map.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -56,7 +58,9 @@
 #define EXIO_SD_CS 4
 #define EXIO_USB_SEL 5
 
-#define HFS_VER "3.69"
+#define HFS_VER "3.70"
+#define MAX_PLANES 100
+#define RANGE_MAX 250
 #ifndef HFS_GH_USER
 #define HFS_GH_USER "stefi01"
 #endif
@@ -77,7 +81,11 @@ enum {
   PG_NIGHT,
   PG_ISS,
   PG_SETTINGS,
-  PG_ABOUT
+  PG_ABOUT,
+  PG_QUAKES,
+  PG_QUSA,
+  PG_QWORLD,
+  PG_QFACT
 };
 
 Arduino_ESP32RGBPanel *rgbBus = nullptr;
@@ -121,6 +129,15 @@ int nHist = 0;
 float pinchDist = 0;
 int geoEdit = 0;
 char geoBuf[18] = "";
+char placeQ[28] = "";
+char placeMsg[40] = "";
+struct ZipHit {
+  char icao[8];
+  char city[18];
+  float lat, lon;
+};
+ZipHit zipHits[4];
+int nZipHits = 0;
 int mapHaveStyle = -1;
 int mapNm = 50;
 uint32_t zoomNeed = 0;
@@ -133,7 +150,7 @@ uint16_t *issShade = nullptr;
 bool issMapOk = false;
 uint32_t lastIssMapTry = 0;
 uint32_t lastFetch = 0;
-enum { NET_NONE = 0, NET_PLANES, NET_MAP, NET_ISS_MAP, NET_FACTS, NET_WX, NET_LAUNCH, NET_OTA, NET_STORM };
+enum { NET_NONE = 0, NET_PLANES, NET_MAP, NET_ISS_MAP, NET_FACTS, NET_WX, NET_LAUNCH, NET_OTA, NET_STORM, NET_QUAKE, NET_FIND };
 uint8_t otaKind = 0;
 char otaLatest[12] = "";
 char otaMsg[44] = "";
@@ -308,9 +325,9 @@ struct Plane {
   int maxAlt, maxGs, durMin;
   bool routeOk, factsOk, timesOk;
 };
-Plane planes[40];
-Plane keepStore[40];
-Plane inboundPlanes[40];
+Plane planes[MAX_PLANES];
+Plane keepStore[MAX_PLANES];
+Plane inboundPlanes[MAX_PLANES];
 int nPlanes = 0;
 int selected = -1;
 char selHex[8] = "";
@@ -321,8 +338,35 @@ int fieldTop = 0;
 struct PlaneMark {
   int idx, x, y, bx, by, bw, bh;
 };
-PlaneMark marks[40];
+PlaneMark marks[MAX_PLANES];
 int nMarks = 0;
+
+struct QuakeItem {
+  char place[48];
+  char status[16];
+  char magType[8];
+  char alert[12];
+  float mag, lat, lon, depth;
+  int felt, nst;
+  time_t when;
+  bool tsunami;
+};
+struct QDot { int x, y, i; };
+QuakeItem quakes[6];
+QuakeItem worldQ[16];
+QuakeItem usaQ[20];
+QDot qDots[32];
+int nQuakes = 0, nWorld = 0, nUsa = 0, nQDots = 0, qPick = -1;
+void qReadExtra(QuakeItem &q, const char *from, const char *until);
+int parseQuakes(const char *src, QuakeItem *dest, int maxn);
+void dotOne(bool usa, int y0, int h, QuakeItem &q, int id);
+uint32_t lastQuake = 0;
+time_t quakeHomeMute = 0;
+uint16_t *usaFb = nullptr;
+uint16_t *worldFb = nullptr;
+int stillW = 800, stillH = 200;
+uint16_t *stillDest = nullptr;
+bool usaTried = false, worldTried = false;
 
 struct SkyObj {
   char name[12];
@@ -511,7 +555,7 @@ void cols() {
 
 const int CX = 400, CY = 176, RR = 160;
 const int MAP_H = 352;
-const int SRC_W = 320, SRC_H = 176;
+const int SRC_W = PW, SRC_H = MAP_H;
 const int ISS_Y0 = 64;
 const int ISS_H = 200;
 const int ISS_SRC_W = 320;
@@ -618,10 +662,11 @@ void loadPrefs() {
   showMarks = prefs.getBool("marks", true);
   dayMode = prefs.getBool("dayv", false);
   blLevel = prefs.getInt("bl", 2);
+  quakeHomeMute = (time_t)prefs.getULong("qmute", 0);
   if (blLevel < 0 || blLevel > 2) blLevel = 2;
   prefs.end();
   if (rangeNm < 5) rangeNm = 5;
-  if (rangeNm > 60) rangeNm = 60;
+  if (rangeNm > RANGE_MAX) rangeNm = RANGE_MAX;
   syncFieldPick();
   cols();
   applyHomeTz();
@@ -641,6 +686,7 @@ void writeScopeSettings() {
   prefs.putBool("marks", showMarks);
   prefs.putBool("dayv", dayMode);
   prefs.putInt("bl", blLevel);
+  prefs.putULong("qmute", (uint32_t)quakeHomeMute);
 }
 
 void saveWifi() {
@@ -934,7 +980,7 @@ bool httpGetBin(const char *url, uint8_t **out, int *outLen) {
     int code = http.GET();
     if (code == 200) {
       int hint = http.getSize();
-      const int CAP = 280000;
+      const int CAP = 520000;
       int cap = (hint > 400 && hint < CAP) ? hint : CAP;
       uint8_t *buf = (uint8_t *)psAlloc(cap);
       if (!buf) buf = (uint8_t *)malloc(cap);
@@ -1139,6 +1185,7 @@ bool jpgPlot(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t *bitmap) {
       if (xx < 0 || xx >= SRC_W) continue;
       jpgSrc[yy * SRC_W + xx] = bitmap[j * w + i];
     }
+    if ((yy & 7) == 7) delay(1);
   }
   return 1;
 }
@@ -1167,17 +1214,24 @@ void scaleMapUp() {
       if (sx >= sw) sx = sw - 1;
       mapFb[y * PW + x] = shade565(jpgSrc[sy * SRC_W + sx]);
     }
+    if ((y & 7) == 7) delay(1);
   }
   mapShade = shadeNum();
+}
+
+int mapSpanNm() {
+  int span = rangeNm * (PW / 2) / RR + 35;
+  if (span < 1) span = 1;
+  return span;
 }
 
 void bbox(float &minLon, float &minLat, float &maxLon, float &maxLat) {
   float c = cosf(homeLat * 0.0174533f);
   if (c < 0.3f) c = 0.3f;
-  float nm = (float)rangeNm + 35.0f;
+  float nm = (float)mapSpanNm();
   float dLon = nm / (60.0f * c);
-  float aspect = (float)SRC_W / (float)SRC_H;
-  float dLat = dLon / aspect;
+  float aspect = (float)PW / (float)MAP_H;
+  float dLat = dLon * c / aspect;
   minLon = homeLon - dLon;
   maxLon = homeLon + dLon;
   minLat = homeLat - dLat;
@@ -1187,7 +1241,10 @@ void bbox(float &minLon, float &minLat, float &maxLon, float &maxLat) {
 bool fetchJpegMap(const char *url) {
   if (!ensureJpgSrc() || !ensureMapFb()) return false;
   const uint16_t SENT = 0x0001;
-  for (int i = 0; i < SRC_W * SRC_H; i++) jpgSrc[i] = SENT;
+  for (int y = 0; y < SRC_H; y++) {
+    for (int x = 0; x < SRC_W; x++) jpgSrc[y * SRC_W + x] = SENT;
+    if ((y & 7) == 7) delay(1);
+  }
   uint8_t *buf = nullptr;
   int got = 0;
   if (!httpGetBin(url, &buf, &got)) return false;
@@ -1236,7 +1293,7 @@ bool fetchMap() {
     if (fetchJpegMap(url)) {
       mapOk = true;
       mapHaveStyle = mapStyle;
-      mapNm = rangeNm + 35;
+      mapNm = mapSpanNm();
       bakeMapLook();
       if (stormOn) paintStormOnMap();
       lastMap = millis();
@@ -1402,7 +1459,7 @@ void paintStormOnMap() {
            "http://mesonet.agron.iastate.edu/cgi-bin/wms/nexrad/n0q.cgi?SERVICE=WMS&REQUEST=GetMap"
            "&VERSION=1.1.1&LAYERS=nexrad-n0q-900913&FORMAT=image/png&TRANSPARENT=TRUE&SRS=EPSG:4326"
            "&BBOX=%.5f,%.5f,%.5f,%.5f&WIDTH=%d&HEIGHT=%d",
-           minLon, minLat, maxLon, maxLat, SRC_W, SRC_H);
+           minLon, minLat, maxLon, maxLat, 320, 176);
   uint8_t *file = nullptr;
   int flen = 0;
   uint8_t *pix = nullptr;
@@ -1448,7 +1505,10 @@ bool fetchIssMap() {
   if (!ensureJpgSrc() || !ensureIssFb()) return false;
   jpgSrcClean = false;
   const uint16_t SENT = 0x0001;
-  for (int i = 0; i < SRC_W * SRC_H; i++) jpgSrc[i] = SENT;
+  for (int y = 0; y < SRC_H; y++) {
+    for (int x = 0; x < SRC_W; x++) jpgSrc[y * SRC_W + x] = SENT;
+    if ((y & 7) == 7) delay(1);
+  }
   TJpgDec.setJpgScale(1);
   TJpgDec.setCallback(jpgPlot);
   TJpgDec.setSwapBytes(false);
@@ -1530,7 +1590,7 @@ void planeTag(int idx, int ix, int iy, const char *call, uint16_t pc) {
   gfx->setTextColor(COL_YEL, COL_BLK);
   gfx->setCursor(bx + 5, by + 3);
   gfx->print(tag);
-  if (nMarks < 40) {
+  if (nMarks < MAX_PLANES) {
     marks[nMarks].idx = idx;
     marks[nMarks].x = ix;
     marks[nMarks].y = iy;
@@ -1699,7 +1759,7 @@ void applyRouteStr(Plane &p, const char *route) {
 
 int snapshotKeep() {
   int nKeep = nPlanes;
-  if (nKeep > 40) nKeep = 40;
+  if (nKeep > MAX_PLANES) nKeep = MAX_PLANES;
   if (nKeep > 0) memcpy(keepStore, planes, sizeof(Plane) * nKeep);
   return nKeep;
 }
@@ -1708,7 +1768,7 @@ void considerPlane(Plane &tmp, int &nBuild) {
   if (tmp.lat == 0.0f && tmp.lon == 0.0f) return;
   float d = nmBetween(tmp.lat, tmp.lon, homeLat, homeLon);
   if (d > (float)rangeNm + 8.0f) return;
-  if (nBuild < 40) {
+  if (nBuild < MAX_PLANES) {
     inboundPlanes[nBuild++] = tmp;
     return;
   }
@@ -3240,12 +3300,12 @@ void fetchLaunches() {
 }
 
 void drawHomeMenu() {
-  const char *lab[] = {"WX", "LIST", "FIELD", "SKY", "SETUP"};
-  const int bw = PW / 5;
+  const char *lab[] = {"WX", "LIST", "FIELD", "SKY", "QUAKE", "SETUP"};
+  const int bw = PW / 6;
   const int bh = PH - MENU_Y;
   gfx->fillRect(0, MENU_Y, PW, bh, COL_BG);
   gfx->setTextSize(2);
-  for (int i = 0; i < 5; i++) {
+  for (int i = 0; i < 6; i++) {
     int x = i * bw;
     gfx->fillRect(x, MENU_Y, bw, bh, COL_MID);
     gfx->fillRect(x + 2, MENU_Y + 2, bw - 4, bh - 4, COL_DIM);
@@ -3278,24 +3338,70 @@ uint16_t mapPix(uint16_t c) {
 
 void bakeMapLook() {
   if (!mapFb || dayMode || mapStyle) return;
-  for (int i = 0; i < PW * MAP_H; i++) mapFb[i] = mapPix(mapFb[i]);
+  for (int y = 0; y < MAP_H; y++) {
+    for (int x = 0; x < PW; x++) mapFb[y * PW + x] = mapPix(mapFb[y * PW + x]);
+    if ((y & 7) == 7) delay(1);
+  }
 }
 
 void reshadeMap() {
   if (!mapFb || !mapOk) return;
   int num = shadeNum();
   if (num == mapShade || mapShade < 1) return;
-  for (int i = 0; i < PW * MAP_H; i++) {
-    uint16_t c = mapFb[i];
-    int r = ((c >> 11) & 31) * num / mapShade;
-    int g = ((c >> 5) & 63) * num / mapShade;
-    int b = (c & 31) * num / mapShade;
-    if (r > 31) r = 31;
-    if (g > 63) g = 63;
-    if (b > 31) b = 31;
-    mapFb[i] = (uint16_t)((r << 11) | (g << 5) | b);
+  for (int y = 0; y < MAP_H; y++) {
+    for (int x = 0; x < PW; x++) {
+      uint16_t c = mapFb[y * PW + x];
+      int r = ((c >> 11) & 31) * num / mapShade;
+      int g = ((c >> 5) & 63) * num / mapShade;
+      int b = (c & 31) * num / mapShade;
+      if (r > 31) r = 31;
+      if (g > 63) g = 63;
+      if (b > 31) b = 31;
+      mapFb[y * PW + x] = (uint16_t)((r << 11) | (g << 5) | b);
+    }
+    if ((y & 7) == 7) delay(1);
   }
   mapShade = num;
+}
+
+static int mapSX = 256, mapSY = 256;
+static int mapScaleKey = -999999;
+
+static int photoRange() {
+  int span = mapNm > 35 ? mapNm - 35 : mapNm;
+  int r = span * RR / (PW / 2);
+  if (r < 1) r = 1;
+  return r;
+}
+
+static void prepMapScale() {
+  int rr = photoRange();
+  int key = mapNm * 500 + rr + (int)(homeLat * 10.0f);
+  if (key == mapScaleKey) return;
+  mapScaleKey = key;
+  if (mapNm <= 0) {
+    mapSX = 256;
+    mapSY = 256;
+    return;
+  }
+  float nm = (float)mapNm;
+  float halfH = nm * (float)MAP_H / (float)PW;
+  float ring = (float)RR / (float)rr;
+  float sX = ((float)PW * 0.5f) / (nm * ring);
+  float sY = ((float)MAP_H * 0.5f) / (halfH * ring);
+  if (sX < 0.05f) sX = 0.05f;
+  if (sY < 0.05f) sY = 0.05f;
+  mapSX = (int)(sX * 256.0f + 0.5f);
+  mapSY = (int)(sY * 256.0f + 0.5f);
+  if (mapSX < 1) mapSX = 1;
+  if (mapSY < 1) mapSY = 1;
+}
+
+static int mapSrcCoord(int v, int origin, int scale, int limit) {
+  int d = v - origin;
+  int s = origin + (int)(((long)d * scale + (d < 0 ? -128 : 128)) / 256);
+  if (s < 0 || s >= limit) return -1;
+  return s;
 }
 
 void blitMap() {
@@ -3303,20 +3409,17 @@ void blitMap() {
     gfx->fillRect(0, 0, PW, MAP_H, COL_BG);
     return;
   }
-  if (mapNm <= 0 || mapNm == rangeNm) {
+  prepMapScale();
+  if (mapSX == 256 && mapSY == 256) {
     gfx->draw16bitRGBBitmap(0, 0, mapFb, PW, MAP_H);
     return;
   }
-  float s = (float)rangeNm / (float)mapNm;
   uint16_t row[PW];
   for (int y = 0; y < MAP_H; y++) {
-    int sy = (int)((float)CY + (float)(y - CY) * s + 0.5f);
+    int sy = mapSrcCoord(y, CY, mapSY, MAP_H);
     for (int x = 0; x < PW; x++) {
-      int sx = (int)((float)CX + (float)(x - CX) * s + 0.5f);
-      if ((unsigned)sx >= (unsigned)PW || (unsigned)sy >= (unsigned)MAP_H)
-        row[x] = COL_BG;
-      else
-        row[x] = mapFb[sy * PW + sx];
+      int sx = mapSrcCoord(x, CX, mapSX, PW);
+      row[x] = (sy < 0 || sx < 0) ? COL_BG : mapFb[sy * PW + sx];
     }
     gfx->draw16bitRGBBitmap(0, y, row, PW, 1);
   }
@@ -3338,21 +3441,18 @@ void restoreRect(int x, int y, int w, int h) {
     gfx->fillRect(x, y, w, h, COL_BG);
     return;
   }
-  if (mapNm <= 0 || mapNm == rangeNm) {
+  prepMapScale();
+  if (mapSX == 256 && mapSY == 256) {
     for (int row = 0; row < h; row++)
       gfx->draw16bitRGBBitmap(x, y + row, &mapFb[(y + row) * PW + x], w, 1);
     return;
   }
-  float s = (float)rangeNm / (float)mapNm;
   uint16_t line[PW];
   for (int yy = 0; yy < h; yy++) {
-    int sy = (int)((float)CY + (float)(y + yy - CY) * s + 0.5f);
+    int sy = mapSrcCoord(y + yy, CY, mapSY, MAP_H);
     for (int xx = 0; xx < w; xx++) {
-      int sx = (int)((float)CX + (float)(x + xx - CX) * s + 0.5f);
-      if ((unsigned)sx >= (unsigned)PW || (unsigned)sy >= (unsigned)MAP_H)
-        line[xx] = COL_BG;
-      else
-        line[xx] = mapFb[sy * PW + sx];
+      int sx = mapSrcCoord(x + xx, CX, mapSX, PW);
+      line[xx] = (sy < 0 || sx < 0) ? COL_BG : mapFb[sy * PW + sx];
     }
     gfx->draw16bitRGBBitmap(x, y + yy, line, w, 1);
   }
@@ -3420,7 +3520,7 @@ void drawPlaneDots() {
     if (showMarks) {
       if (i == selected) gfx->drawCircle(ix, iy, 12, COL_MAG);
       planeArrow(ix, iy, planes[i].hdg, pc);
-      if (nMarks < 40) {
+      if (nMarks < MAX_PLANES) {
         marks[nMarks].idx = i;
         marks[nMarks].x = ix;
         marks[nMarks].y = iy;
@@ -3490,12 +3590,36 @@ void drawLiveHud() {
   drawHomeClock();
 }
 
+int homeQuake() {
+  int best = -1;
+  for (int i = 0; i < nQuakes; i++) {
+    if (!quakes[i].when || quakes[i].when == quakeHomeMute) continue;
+    if (milesBetween(quakes[i].lat, quakes[i].lon) > 150) continue;
+    if (best < 0 || quakes[i].when > quakes[best].when) best = i;
+  }
+  return best;
+}
+
+void drawHomeQuake() {
+  int q = homeQuake();
+  if (q < 0) return;
+  gfx->fillRoundRect(90, 48, 560, 36, 6, COL_AMB);
+  gfx->setTextColor(COL_BG, COL_AMB);
+  gfx->setTextSize(2);
+  char line[48];
+  int mi = milesBetween(quakes[q].lat, quakes[q].lon);
+  snprintf(line, sizeof(line), "M%.1f  %d mi %s", quakes[q].mag, mi,
+           compassWord(quakes[q].lat, quakes[q].lon));
+  centre(line, 370, 56);
+}
+
 void paintOverlays() {
   drawRings();
   drawPlaneDots();
   drawLiveHud();
   gfx->fillCircle(CX, CY, 5, COL_MAG);
   drawCompass();
+  drawHomeQuake();
 }
 
 void paintRadar() {
@@ -3511,6 +3635,7 @@ void refreshScopeTraffic() {
   drawLiveHud();
   gfx->fillCircle(CX, CY, 5, COL_MAG);
   drawCompass();
+  drawHomeQuake();
 }
 
 bool onCompass(int x, int y) {
@@ -3527,14 +3652,13 @@ void mapPut(int x, int y) {
   if (onCompass(x, y)) return;
   uint16_t c = COL_BG;
   if (mapOk && mapFb) {
-    if (mapNm <= 0 || mapNm == rangeNm)
+    prepMapScale();
+    if (mapSX == 256 && mapSY == 256)
       c = mapFb[y * PW + x];
     else {
-      float s = (float)rangeNm / (float)mapNm;
-      int sx = (int)((float)CX + (float)(x - CX) * s + 0.5f);
-      int sy = (int)((float)CY + (float)(y - CY) * s + 0.5f);
-      if ((unsigned)sx < (unsigned)PW && (unsigned)sy < (unsigned)MAP_H)
-        c = mapFb[sy * PW + sx];
+      int sx = mapSrcCoord(x, CX, mapSX, PW);
+      int sy = mapSrcCoord(y, CY, mapSY, MAP_H);
+      if (sx >= 0 && sy >= 0) c = mapFb[sy * PW + sx];
     }
   }
   gfx->drawPixel(x, y, c);
@@ -3747,7 +3871,7 @@ void otaCheckGithub() {
   strlcpy(otaLatest, body, sizeof(otaLatest));
   if (verPack(otaLatest) > verPack(HFS_VER)) {
     otaNewer = true;
-    snprintf(otaMsg, sizeof(otaMsg), "new  %s  tap INSTALL", otaLatest);
+    otaNote("Tap INSTALL when you are ready.");
   } else if (verPack(otaLatest) == verPack(HFS_VER))
     otaNote("this is the latest");
   else
@@ -3866,6 +3990,8 @@ void netTask(void *pv) {
       else if (job == NET_LAUNCH) fetchLaunches();
       else if (job == NET_OTA) runOtaJob();
       else if (job == NET_STORM) fetchStorm();
+      else if (job == NET_QUAKE) pullQuakes();
+      else if (job == NET_FIND) fetchPlace();
       netDoneJob = job;
       netDone = true;
       netBusy = false;
@@ -3906,6 +4032,14 @@ void takeNetResult() {
     drawLaunch();
   } else if (j == NET_OTA && page == PG_ABOUT) {
     drawAbout();
+  } else if (j == NET_FIND && geoEdit == 3) {
+    drawPlacePad();
+  } else if (j == NET_QUAKE) {
+    if (page == PG_QUAKES) drawQuakes();
+    else if (page == PG_QUSA) drawQuakeUsa();
+    else if (page == PG_QWORLD) drawQuakeWorld();
+    else if (page == PG_QFACT) drawQuakeFact();
+    else if (page == PG_SCOPE) drawScope();
   }
   if (netPend && !netBusy && !netJob) {
     if (netPend == NET_FACTS && selected >= 0 && selected < nPlanes &&
@@ -3917,6 +4051,612 @@ void takeNetResult() {
       askNet(pend);
     }
   }
+}
+
+bool qCopyQuoted(const char *p, char *out, int n) {
+  if (!p || !out || n < 2) return false;
+  if (*p == '"') p++;
+  int i = 0;
+  while (*p && *p != '"' && i < n - 1) {
+    if (*p == '\\' && p[1]) p++;
+    out[i++] = *p++;
+  }
+  out[i] = 0;
+  return i > 0;
+}
+
+void qReadExtra(QuakeItem &q, const char *from, const char *until) {
+  const char *co = strstr(from, "\"coordinates\":[");
+  if (co && (!until || co < until)) {
+    const char *n = co + 15;
+    while (*n == ' ') n++;
+    q.lon = (float)atof(n);
+    const char *c1 = strchr(n, ',');
+    if (c1) {
+      q.lat = (float)atof(c1 + 1);
+      const char *c2 = strchr(c1 + 1, ',');
+      if (c2) q.depth = (float)atof(c2 + 1);
+    }
+  }
+  const char *st = strstr(from, "\"status\":\"");
+  if (st && (!until || st < until)) qCopyQuoted(st + 10, q.status, sizeof(q.status));
+  const char *mt = strstr(from, "\"magType\":\"");
+  if (mt && (!until || mt < until)) qCopyQuoted(mt + 11, q.magType, sizeof(q.magType));
+  const char *al = strstr(from, "\"alert\":\"");
+  if (al && (!until || al < until)) qCopyQuoted(al + 9, q.alert, sizeof(q.alert));
+  const char *fe = strstr(from, "\"felt\":");
+  if (fe && (!until || fe < until) && fe[7] != 'n') q.felt = atoi(fe + 7);
+  const char *ns = strstr(from, "\"nst\":");
+  if (ns && (!until || ns < until) && ns[6] != 'n') q.nst = atoi(ns + 6);
+  const char *ts = strstr(from, "\"tsunami\":");
+  if (ts && (!until || ts < until)) q.tsunami = atoi(ts + 11) != 0;
+}
+
+int parseQuakes(const char *src, QuakeItem *dest, int maxn) {
+  int n = 0;
+  const char *p = src ? src : "";
+  while (n < maxn) {
+    const char *mg = strstr(p, "\"mag\":");
+    if (!mg) break;
+    const char *pl = strstr(mg, "\"place\":\"");
+    const char *tm = strstr(mg, "\"time\":");
+    if (!pl || !tm) break;
+    QuakeItem &q = dest[n];
+    q.mag = (float)atof(mg + 6);
+    q.lat = 0;
+    q.lon = 0;
+    q.depth = -1;
+    q.felt = -1;
+    q.nst = -1;
+    q.status[0] = q.magType[0] = q.alert[0] = 0;
+    q.tsunami = false;
+    qCopyQuoted(pl + 9, q.place, sizeof(q.place));
+    q.when = (time_t)(atof(tm + 7) / 1000.0);
+    const char *nextMag = strstr(pl + 9, "\"mag\":");
+    qReadExtra(q, pl, nextMag);
+    n++;
+    p = pl + 9;
+  }
+  return n;
+}
+
+static char qStore[27000];
+static const char *httpUa = nullptr;
+
+bool httpGetStore(const char *url, char *buf, int cap, uint16_t timeout) {
+  if (!buf || cap < 8) return false;
+  buf[0] = 0;
+  if (WiFi.status() != WL_CONNECTED) return false;
+  if (!httpLock()) return false;
+  WiFiClientSecure c;
+  c.setInsecure();
+  HTTPClient http;
+  hfsHttp(http, timeout);
+  if (httpUa && httpUa[0]) http.setUserAgent(httpUa);
+  bool ok = false;
+  if (http.begin(c, url)) {
+    http.addHeader("Accept", "application/json,*/*");
+    http.addHeader("Accept-Encoding", "identity");
+    if (http.GET() == 200) {
+      WiFiClient *s = http.getStreamPtr();
+      int got = 0;
+      uint32_t t0 = millis();
+      while (got < cap - 1 && millis() - t0 < timeout) {
+        int n = s->available();
+        if (n > 0) {
+          if (n > 1024) n = 1024;
+          if (got + n > cap - 1) n = cap - 1 - got;
+          int r = s->readBytes(buf + got, (size_t)n);
+          if (r <= 0) break;
+          got += r;
+          delay(3);
+          continue;
+        }
+        if (!s->connected()) break;
+        delay(2);
+      }
+      buf[got] = 0;
+      ok = got > 20;
+    }
+    http.end();
+  }
+  c.stop();
+  httpUnlock();
+  return ok;
+}
+
+static char placeStore[4096];
+
+void rankAirports(float lat, float lon) {
+  nZipHits = 0;
+  for (int i = 0; homeFields[i].icao; i++) {
+    float d = nmBetween(lat, lon, homeFields[i].lat, homeFields[i].lon);
+    if (nZipHits == 4) {
+      float worst = nmBetween(lat, lon, zipHits[3].lat, zipHits[3].lon);
+      if (d >= worst) continue;
+    }
+    int pos = (nZipHits < 4) ? nZipHits : 3;
+    if (nZipHits < 4) nZipHits++;
+    while (pos > 0 && d < nmBetween(lat, lon, zipHits[pos - 1].lat, zipHits[pos - 1].lon)) {
+      zipHits[pos] = zipHits[pos - 1];
+      pos--;
+    }
+    strlcpy(zipHits[pos].icao, homeFields[i].icao, sizeof(zipHits[pos].icao));
+    strlcpy(zipHits[pos].city, homeFields[i].city, sizeof(zipHits[pos].city));
+    zipHits[pos].lat = homeFields[i].lat;
+    zipHits[pos].lon = homeFields[i].lon;
+  }
+}
+
+void foldPlace(const char *in, char *out, int n) {
+  int j = 0;
+  for (int i = 0; in[i] && j < n - 1; i++) {
+    unsigned char c = (unsigned char)in[i];
+    if (c == ' ') continue;
+    out[j++] = (char)toupper(c);
+  }
+  out[j] = 0;
+}
+
+bool localPlace(const char *q) {
+  char fold[28];
+  foldPlace(q, fold, sizeof(fold));
+  int n = (int)strlen(fold);
+  if (n < 3) return false;
+  bool letters = true;
+  for (int i = 0; fold[i]; i++)
+    if (!isalpha((unsigned char)fold[i])) letters = false;
+  float lat = 0, lon = 0;
+  bool hit = false;
+  if (letters && n <= 4) {
+    for (int i = 0; homeFields[i].icao; i++) {
+      if (!icaoMatch(fold, homeFields[i].icao)) continue;
+      lat = homeFields[i].lat;
+      lon = homeFields[i].lon;
+      hit = true;
+      break;
+    }
+  }
+  if (!hit) {
+    for (int i = 0; homeFields[i].icao; i++) {
+      char city[24];
+      foldPlace(homeFields[i].city, city, sizeof(city));
+      if (!city[0] || strcmp(fold, city)) continue;
+      lat = homeFields[i].lat;
+      lon = homeFields[i].lon;
+      hit = true;
+      break;
+    }
+  }
+  if (!hit) return false;
+  rankAirports(lat, lon);
+  strlcpy(placeMsg, nZipHits ? "tap an airport" : "no saved airport near there", sizeof(placeMsg));
+  return true;
+}
+
+void fetchPlace() {
+  char q[28];
+  strlcpy(q, placeQ, sizeof(q));
+  if (localPlace(q)) return;
+  int n = 0;
+  bool digits = q[0] != 0;
+  for (int i = 0; q[i]; i++) {
+    if (isdigit((unsigned char)q[i])) n++;
+    else if (q[i] != ' ') digits = false;
+  }
+  float lat = 0, lon = 0;
+  bool got = false;
+  if (digits && n == 5) {
+    char z[8], url[64];
+    int k = 0;
+    for (int i = 0; q[i] && k < 5; i++)
+      if (isdigit((unsigned char)q[i])) z[k++] = q[i];
+    z[k] = 0;
+    snprintf(url, sizeof(url), "https://api.zippopotam.us/us/%s", z);
+    httpUa = "HomeFieldScope/1.0";
+    bool zipOk = httpGetStore(url, placeStore, sizeof(placeStore), 8000);
+    httpUa = nullptr;
+    if (!zipOk) {
+      strlcpy(placeMsg, "lookup failed", sizeof(placeMsg));
+      nZipHits = 0;
+      return;
+    }
+    const char *la = strstr(placeStore, "\"latitude\":");
+    const char *lo = strstr(placeStore, "\"longitude\":");
+    if (la && lo) {
+      sscanf(la, "\"latitude\": \"%f\"", &lat);
+      sscanf(lo, "\"longitude\": \"%f\"", &lon);
+      got = !(lat == 0 && lon == 0);
+    }
+  } else if (q[0]) {
+    char enc[80], url[220];
+    int j = 0;
+    for (int i = 0; q[i] && j < (int)sizeof(enc) - 4; i++) {
+      char c = q[i];
+      if (isalnum((unsigned char)c)) enc[j++] = c;
+      else if (c == ' ') {
+        enc[j++] = '%';
+        enc[j++] = '2';
+        enc[j++] = '0';
+      }
+    }
+    enc[j] = 0;
+    snprintf(url, sizeof(url),
+             "https://nominatim.openstreetmap.org/search?q=%s&format=json&limit=1&countrycodes=us",
+             enc);
+    httpUa = "HomeFieldScope/1.0";
+    bool cityOk = httpGetStore(url, placeStore, sizeof(placeStore), 8000);
+    httpUa = nullptr;
+    if (!cityOk) {
+      strlcpy(placeMsg, "lookup failed", sizeof(placeMsg));
+      nZipHits = 0;
+      return;
+    }
+    const char *la = strstr(placeStore, "\"lat\":\"");
+    const char *lo = la ? strstr(la, "\"lon\":\"" ) : nullptr;
+    if (la && lo) {
+      lat = (float)atof(la + 7);
+      lon = (float)atof(lo + 7);
+      got = !(lat == 0 && lon == 0);
+    }
+  }
+  if (!got) {
+    strlcpy(placeMsg, q[0] ? "no match" : "type a zip or a city", sizeof(placeMsg));
+    nZipHits = 0;
+    return;
+  }
+  rankAirports(lat, lon);
+  strlcpy(placeMsg, nZipHits ? "tap an airport" : "no saved airport near there", sizeof(placeMsg));
+}
+
+void pullQuakes() {
+  nQuakes = 0;
+  char url[240];
+  snprintf(url, sizeof(url),
+           "https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson"
+           "&latitude=%.4f&longitude=%.4f&maxradiuskm=800&minmagnitude=2.5&orderby=time&limit=6",
+           homeLat, homeLon);
+  if (httpGetStore(url, qStore, sizeof(qStore), 12000))
+    nQuakes = parseQuakes(qStore, quakes, 6);
+  nWorld = 0;
+  if (httpGetStore("https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson"
+                   "&minmagnitude=4.5&orderby=time&limit=16",
+                   qStore, sizeof(qStore), 12000))
+    nWorld = parseQuakes(qStore, worldQ, 16);
+  nUsa = 0;
+  snprintf(url, sizeof(url),
+           "https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson"
+           "&minlatitude=18&maxlatitude=72&minlongitude=-170&maxlongitude=-66"
+           "&minmagnitude=2.5&orderby=time&limit=20");
+  if (httpGetStore(url, qStore, sizeof(qStore), 12000))
+    nUsa = parseQuakes(qStore, usaQ, 20);
+  lastQuake = millis();
+}
+
+bool stillPlot(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t *bitmap) {
+  if (!stillDest || !bitmap) return 0;
+  for (uint16_t j = 0; j < h; j++) {
+    int yy = y + j;
+    if (yy < 0 || yy >= stillH) continue;
+    for (uint16_t i = 0; i < w; i++) {
+      int xx = x + i;
+      if (xx < 0 || xx >= stillW) continue;
+      stillDest[yy * stillW + xx] = shade565(bitmap[j * w + i]);
+    }
+    if ((yy & 7) == 7) delay(1);
+  }
+  return 1;
+}
+
+bool buildStill(uint16_t **fb, int h, const uint8_t *jpg, unsigned len) {
+  if (*fb) return true;
+  *fb = (uint16_t *)ps_malloc((size_t)800 * h * 2);
+  if (!*fb) *fb = (uint16_t *)malloc((size_t)800 * h * 2);
+  if (!*fb) return false;
+  uint8_t *ram = (uint8_t *)ps_malloc(len);
+  if (!ram) ram = (uint8_t *)malloc(len);
+  if (!ram) {
+    free(*fb);
+    *fb = nullptr;
+    return false;
+  }
+  memcpy_P(ram, jpg, len);
+  stillDest = *fb;
+  stillW = 800;
+  stillH = h;
+  memset(stillDest, 0, (size_t)800 * h * 2);
+  TJpgDec.setJpgScale(1);
+  TJpgDec.setCallback(stillPlot);
+  TJpgDec.setSwapBytes(false);
+  int rc = TJpgDec.drawJpg(0, 0, ram, len);
+  if (rc != 0) {
+    memset(stillDest, 0, (size_t)800 * h * 2);
+    TJpgDec.setSwapBytes(true);
+    rc = TJpgDec.drawJpg(0, 0, ram, len);
+    TJpgDec.setSwapBytes(false);
+  }
+  free(ram);
+  stillDest = nullptr;
+  TJpgDec.setCallback(jpgPlot);
+  if (rc != 0) {
+    free(*fb);
+    *fb = nullptr;
+    return false;
+  }
+  return true;
+}
+
+void blitStill(uint16_t *fb, int y0, int h) {
+  if (!fb) return;
+  for (int y = 0; y < h; y += 8) {
+    int rows = 8;
+    if (y + rows > h) rows = h - y;
+    gfx->draw16bitRGBBitmap(0, y0 + y, fb + (size_t)y * 800, 800, rows);
+  }
+}
+
+bool usaLocal(float lat, float lon, int *sx, int *sy) {
+  float ix, iy;
+  if (lat >= 51.0f && lat <= 71.5f && lon >= -170.0f && lon <= -129.0f) {
+    ix = 16.0f + (lon + 170.0f) / 41.0f * 152.0f;
+    iy = 16.0f + (71.5f - lat) / 20.5f * 112.0f;
+  } else if (lat >= 18.7f && lat <= 22.4f && lon >= -160.3f && lon <= -154.7f) {
+    ix = 16.0f + (lon + 160.3f) / 5.6f * 152.0f;
+    iy = 156.0f + (22.4f - lat) / 3.7f * 108.0f;
+  } else if (lat >= 24.2f && lat <= 49.6f && lon >= -125.0f && lon <= -66.5f) {
+    ix = 188.0f + (lon + 125.0f) / 58.5f * 604.0f;
+    iy = 8.0f + (49.6f - lat) / 25.4f * 264.0f;
+  } else return false;
+  int x = (int)ix;
+  int y = (int)iy;
+  if (x < 4 || x >= PW - 4 || y < 0 || y >= 280) return false;
+  *sx = x;
+  *sy = y;
+  return true;
+}
+
+int worldX(float lon) { return (int)((lon + 180.0f) * (PW / 360.0f)); }
+int worldY(float lat, int h) { return (int)((72.0f - lat) * ((float)h / 134.0f)); }
+
+void dotOne(bool usa, int y0, int h, QuakeItem &q, int id) {
+  if (q.lat == 0 && q.lon == 0) return;
+  int x, y;
+  bool on;
+  if (usa) on = usaLocal(q.lat, q.lon, &x, &y);
+  else {
+    x = worldX(q.lon);
+    y = worldY(q.lat, h);
+    on = y >= 0 && y < h;
+  }
+  if (!on) return;
+  y += y0;
+  uint16_t mc = q.mag >= 4 ? COL_AMB : COL_HOT;
+  gfx->fillCircle(x, y, q.mag >= 5 ? 10 : 7, mc);
+  gfx->drawCircle(x, y, q.mag >= 5 ? 14 : 11, COL_TXT);
+  if (nQDots < 32) {
+    qDots[nQDots].x = x;
+    qDots[nQDots].y = y;
+    qDots[nQDots].i = id;
+    nQDots++;
+  }
+}
+
+void plotQuakeDots(bool usa, int y0, int h) {
+  nQDots = 0;
+  int hx, hy;
+  bool on;
+  if (usa) on = usaLocal(homeLat, homeLon, &hx, &hy);
+  else {
+    hx = worldX(homeLon);
+    hy = worldY(homeLat, h);
+    on = hy >= 0 && hy < h;
+  }
+  if (on) gfx->fillCircle(hx, y0 + hy, 5, shade565(RGB565(255, 70, 180)));
+  if (usa) {
+    for (int i = 0; i < nUsa; i++) dotOne(true, y0, h, usaQ[i], 200 + i);
+  } else {
+    for (int i = 0; i < nQuakes; i++) dotOne(false, y0, h, quakes[i], i);
+    for (int i = 0; i < nWorld; i++) dotOne(false, y0, h, worldQ[i], 100 + i);
+  }
+}
+
+int dotAt(int x, int y) {
+  int best = -1;
+  int bestD = 36 * 36;
+  for (int i = 0; i < nQDots; i++) {
+    int dx = x - qDots[i].x;
+    int dy = y - qDots[i].y;
+    int d = dx * dx + dy * dy;
+    if (d < bestD) {
+      bestD = d;
+      best = qDots[i].i;
+    }
+  }
+  return best;
+}
+
+int milesBetween(float lat, float lon) {
+  const float d = 0.0174532925f;
+  float p1 = homeLat * d, p2 = lat * d;
+  float dp = (lat - homeLat) * d, dl = (lon - homeLon) * d;
+  float a = sinf(dp / 2) * sinf(dp / 2) + cosf(p1) * cosf(p2) * sinf(dl / 2) * sinf(dl / 2);
+  float km = 6371.0f * 2 * atan2f(sqrtf(a), sqrtf(1 - a));
+  return (int)(km * 0.621371f + 0.5f);
+}
+
+const char *compassWord(float lat, float lon) {
+  float d = 0.0174532925f;
+  float y = sinf((lon - homeLon) * d) * cosf(lat * d);
+  float x = cosf(homeLat * d) * sinf(lat * d) - sinf(homeLat * d) * cosf(lat * d) * cosf((lon - homeLon) * d);
+  int deg = (int)(atan2f(y, x) * 57.2957795f);
+  if (deg < 0) deg += 360;
+  const char *w[] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+  return w[((deg + 22) / 45) & 7];
+}
+
+void qFactLine(int x, int y, const char *k, const char *v) {
+  gfx->setTextSize(2);
+  gfx->setTextColor(COL_MID, COL_BG);
+  gfx->setCursor(x, y);
+  gfx->print(k);
+  gfx->setTextColor(COL_TXT, COL_BG);
+  gfx->setCursor(x + 150, y);
+  gfx->print(v);
+}
+
+void drawQuakes() {
+  page = PG_QUAKES;
+  gfx->fillScreen(COL_BG);
+  drawBackHome();
+  gfx->setTextColor(COL_HOT, COL_BG);
+  gfx->setTextSize(3);
+  centre("QUAKES", CX, 12);
+  chip(200, 52, 140, 40, "USA", false);
+  chip(360, 52, 170, 40, "WORLD", false);
+  gfx->setTextSize(2);
+  gfx->setTextColor(COL_MID, COL_BG);
+  gfx->setCursor(16, 100);
+  gfx->print("within 500 miles, 2.5 and higher");
+  if (!nQuakes) {
+    centre(lastQuake ? "none within 500 miles" : "waiting", CX, 240);
+    return;
+  }
+  time_t now = time(nullptr);
+  for (int i = 0; i < nQuakes; i++) {
+    int y = 128 + i * 52;
+    gfx->fillRoundRect(16, y, 768, 46, 8, COL_DIM);
+    gfx->fillCircle(46, y + 23, 14, quakes[i].mag >= 4 ? COL_AMB : COL_HOT);
+    char line[72];
+    int age = (int)((now - quakes[i].when) / 60);
+    if (age < 0) age = 0;
+    snprintf(line, sizeof(line), "%.1f", quakes[i].mag);
+    gfx->setTextSize(1);
+    gfx->setTextColor(COL_BG, quakes[i].mag >= 4 ? COL_AMB : COL_HOT);
+    centre(line, 46, y + 16);
+    snprintf(line, sizeof(line), "%s    %d min", quakes[i].place, age);
+    gfx->setTextSize(2);
+    gfx->setTextColor(COL_TXT, COL_DIM);
+    gfx->setCursor(72, y + 14);
+    gfx->print(line);
+  }
+}
+
+void drawQuakeUsa() {
+  page = PG_QUSA;
+  gfx->fillScreen(COL_BG);
+  drawBackHome();
+  chip(160, 52, 120, 40, "LIST", false);
+  chip(300, 52, 150, 40, "WORLD", false);
+  gfx->setTextColor(COL_HOT, COL_BG);
+  gfx->setTextSize(3);
+  centre("USA", 540, 58);
+  if (!usaFb && !netBusy) {
+    usaTried = true;
+    buildStill(&usaFb, 280, USA_MAP_JPG, USA_MAP_JPG_LEN);
+  }
+  if (usaFb) blitStill(usaFb, 100, 280);
+  else {
+    gfx->setTextSize(2);
+    gfx->setTextColor(COL_MID, COL_BG);
+    centre(netBusy ? "map waiting" : "map did not open", CX, 240);
+  }
+  plotQuakeDots(true, 100, 280);
+  gfx->setTextSize(2);
+  gfx->setTextColor(COL_MID, COL_BG);
+  gfx->setCursor(16, 400);
+  gfx->print("2.5 and higher    tap a quake");
+}
+
+void drawQuakeWorld() {
+  page = PG_QWORLD;
+  gfx->fillScreen(COL_BG);
+  drawBackHome();
+  chip(160, 52, 120, 40, "LIST", false);
+  chip(300, 52, 120, 40, "USA", false);
+  gfx->setTextColor(COL_HOT, COL_BG);
+  gfx->setTextSize(3);
+  centre("WORLD", 540, 58);
+  if (!worldFb && !netBusy) {
+    worldTried = true;
+    buildStill(&worldFb, 200, WORLD_MAP_JPG, WORLD_MAP_JPG_LEN);
+  }
+  if (worldFb) blitStill(worldFb, 140, 200);
+  else {
+    gfx->setTextSize(2);
+    gfx->setTextColor(COL_MID, COL_BG);
+    centre(netBusy ? "map waiting" : "map did not open", CX, 240);
+  }
+  plotQuakeDots(false, 140, 200);
+  gfx->setTextSize(2);
+  gfx->setTextColor(COL_MID, COL_BG);
+  gfx->setCursor(16, 360);
+  gfx->print("4.5 and higher    tap a quake");
+}
+
+void drawQuakeFact() {
+  page = PG_QFACT;
+  gfx->fillScreen(COL_BG);
+  drawBackHome();
+  gfx->setTextSize(3);
+  gfx->setTextColor(COL_HOT, COL_BG);
+  centre("QUAKE", CX, 12);
+  QuakeItem *qp = nullptr;
+  if (qPick >= 200 && qPick - 200 < nUsa) qp = &usaQ[qPick - 200];
+  else if (qPick >= 100 && qPick - 100 < nWorld) qp = &worldQ[qPick - 100];
+  else if (qPick >= 0 && qPick < nQuakes) qp = &quakes[qPick];
+  if (!qp) {
+    centre("pick a quake", CX, 220);
+    return;
+  }
+  QuakeItem &q = *qp;
+  char line[72];
+  gfx->setTextSize(5);
+  gfx->setTextColor(q.mag >= 4 ? COL_AMB : COL_HOT, COL_BG);
+  gfx->setCursor(16, 64);
+  snprintf(line, sizeof(line), "M%.1f", q.mag);
+  gfx->print(line);
+  if (q.magType[0]) {
+    gfx->setTextSize(2);
+    gfx->setTextColor(COL_MID, COL_BG);
+    gfx->print("  ");
+    gfx->print(q.magType);
+  }
+  gfx->setTextSize(2);
+  gfx->setTextColor(COL_TXT, COL_BG);
+  gfx->setCursor(16, 120);
+  gfx->print(q.place);
+  time_t now = time(nullptr);
+  int age = q.when ? (int)((now - q.when) / 60) : -1;
+  if (age < 0) strlcpy(line, "time waiting", sizeof(line));
+  else snprintf(line, sizeof(line), "%d min ago", age);
+  gfx->setCursor(16, 148);
+  gfx->print(line);
+  snprintf(line, sizeof(line), "%.2f  %.2f", q.lat, q.lon);
+  qFactLine(16, 190, "WHERE", line);
+  if (q.depth >= 0) {
+    const char *deep = q.depth < 70 ? "shallow" : (q.depth < 300 ? "mid" : "deep");
+    snprintf(line, sizeof(line), "%.0f km %s", q.depth, deep);
+  } else strlcpy(line, "--", sizeof(line));
+  qFactLine(420, 190, "DEPTH", line);
+  int mi = milesBetween(q.lat, q.lon);
+  snprintf(line, sizeof(line), "%d mi %s", mi, compassWord(q.lat, q.lon));
+  qFactLine(16, 224, "FROM YOU", line);
+  int mins = (int)((mi * 1.60934f) / 3.5f / 60.0f + 0.5f);
+  if (mins < 1) strlcpy(line, "under 1 min", sizeof(line));
+  else snprintf(line, sizeof(line), "%d min", mins);
+  qFactLine(420, 224, "WAVE", line);
+  if (q.felt >= 0) snprintf(line, sizeof(line), "%d reports", q.felt);
+  else strlcpy(line, "--", sizeof(line));
+  qFactLine(16, 258, "FELT", line);
+  if (q.nst >= 0) snprintf(line, sizeof(line), "%d stations", q.nst);
+  else strlcpy(line, "--", sizeof(line));
+  qFactLine(420, 258, "STATIONS", line);
+  qFactLine(16, 292, "STATUS", q.status[0] ? q.status : "--");
+  qFactLine(420, 292, "ALERT", q.alert[0] ? q.alert : "--");
+  gfx->setTextSize(2);
+  gfx->setTextColor(q.tsunami ? COL_AMB : COL_MID, COL_BG);
+  gfx->setCursor(16, 336);
+  gfx->print(q.tsunami ? "TSUNAMI FLAG" : "no tsunami flag");
 }
 
 void drawScope() {
@@ -4305,7 +5045,7 @@ void drawField() {
   gfx->setCursor(28, 116);
   gfx->print(known >= 0 ? homeFields[known].city : "home field");
 
-  int ord[40];
+  int ord[MAX_PLANES];
   sortField(ord, nPlanes);
   gfx->fillRoundRect(404, 56, 380, 90, 6, COL_DIM);
   gfx->setTextColor(COL_AMB, COL_DIM);
@@ -4940,6 +5680,13 @@ void ch422Bit(int bit, bool on) {
   Wire.endTransmission();
 }
 
+void lcdResetPulse() {
+  ch422Bit(EXIO_LCD_RST, false);
+  delay(20);
+  ch422Bit(EXIO_LCD_RST, true);
+  delay(120);
+}
+
 void boardIoBegin() {
   Wire.begin(TOUCH_SDA, TOUCH_SCL);
   ch422Write(CH422_WR_SET, 0x01);
@@ -5011,6 +5758,13 @@ void drawAbout() {
   centre("check for updates", CX, 220);
   chip(40, 252, 350, 48, "CHECK", false);
   chip(410, 252, 350, 48, "INSTALL", otaNewer);
+  if (otaNewer) {
+    gfx->setTextColor(COL_TXT, COL_BG);
+    gfx->setTextSize(2);
+    centre("A newer version is ready to install.", CX, 318);
+    centre("The picture will jump and shift while it installs.", CX, 344);
+    centre("Leave the power plugged in. It restarts by itself.", CX, 370);
+  }
   drawOtaStatus();
 }
 
@@ -5073,7 +5827,7 @@ void drawSettings() {
     chip(400, 340, 140, 36, "F", unitsF);
     chip(560, 340, 140, 36, "C", !unitsF);
 
-    chip(24, 384, 240, 36, "STORM", stormOn);
+    chip(24, 384, 240, 36, "STORMS", stormOn);
 
     chip(24, 424, 250, 40, "MARKERS", showMarks);
     chip(290, 424, 250, 40, "NUMBERS", !showMarks);
@@ -5081,7 +5835,8 @@ void drawSettings() {
   } else {
     gfx->setTextColor(COL_MID, COL_BG);
     gfx->setTextSize(2);
-    centre("AIRPORT CODE", CX, 108);
+    centre("AIRPORT CODE", 280, 108);
+    chip(520, 96, 256, 40, "ZIP / CITY", false);
     for (int i = 0; i < 4; i++) {
       char ch[2] = {homeIcao[i] ? homeIcao[i] : '-', 0};
       chip(80 + i * 160, 140, 140, 52, ch, false);
@@ -5147,7 +5902,7 @@ void tapSettings(int x, int y) {
       savePrefs();
       requestZoomRefresh();
     } else if (hit(x, y, 520, 108, 600, 148)) {
-      rangeNm = min(60, rangeNm + 5);
+      rangeNm = min(RANGE_MAX, rangeNm + 5);
       savePrefs();
       requestZoomRefresh();
     } else if (hit(x, y, 24, 196, 264, 236) || hit(x, y, 240, 340, 380, 376)) {
@@ -5221,6 +5976,13 @@ void tapSettings(int x, int y) {
     }
     drawSettings();
   } else {
+    if (hit(x, y, 520, 96, 776, 136)) {
+      geoEdit = 3;
+      nZipHits = 0;
+      placeMsg[0] = 0;
+      drawPlacePad();
+      return;
+    }
     for (int i = 0; i < 4; i++) {
       if (hit(x, y, 80 + i * 160, 140, 220 + i * 160, 192)) {
         bumpIcaoLetter(i);
@@ -5274,6 +6036,8 @@ void tapSettings(int x, int y) {
       gfx->setTextSize(2);
       centre("saved", CX, 200);
       delay(400);
+      lcdResetPulse();
+      lcdResetPulse();
       ESP.restart();
     }
   }
@@ -5306,6 +6070,127 @@ void drawGeoPad() {
   gfx->setTextColor(COL_MID, COL_BG);
   gfx->setTextSize(2);
   centre("then APPLY FIELD on location", CX, 400);
+}
+
+void drawPlacePad() {
+  gfx->fillScreen(COL_BG);
+  chip(8, 8, 140, 36, "< BACK", false);
+  chip(652, 8, 140, 36, "HOME", true);
+  gfx->setTextColor(COL_HOT, COL_BG);
+  gfx->setTextSize(2);
+  centre("ZIP OR CITY", CX, 16);
+  gfx->fillRoundRect(80, 56, 640, 48, 6, COL_DIM);
+  gfx->setTextColor(COL_YEL, COL_DIM);
+  gfx->setTextSize(3);
+  centre(placeQ[0] ? placeQ : "-----", CX, 68);
+  gfx->setTextColor(COL_MID, COL_BG);
+  gfx->setTextSize(2);
+  centre(placeMsg[0] ? placeMsg : "zip, city, or airport code", CX, 116);
+  if (nZipHits) {
+    for (int i = 0; i < nZipHits && i < 4; i++) {
+      char row[28];
+      snprintf(row, sizeof(row), "%s  %s", zipHits[i].icao, zipHits[i].city);
+      chip(40, 150 + i * 52, 520, 44, row, false);
+    }
+    chip(580, 150, 180, 44, "TYPE", false);
+    chip(580, 202, 180, 44, "CLEAR", false);
+    return;
+  }
+  const char *rows = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  for (int i = 0; i < 26; i++) {
+    char ch[2] = {rows[i], 0};
+    int col = i % 9, row = i / 9;
+    chip(16 + col * 86, 148 + row * 52, 78, 44, ch, false);
+  }
+  for (int i = 0; i < 10; i++) {
+    char ch[2] = {(char)('0' + i), 0};
+    chip(16 + i * 56, 312, 50, 40, ch, false);
+  }
+  chip(16, 364, 140, 44, "SPACE", false);
+  chip(168, 364, 120, 44, "DEL", false);
+  chip(300, 364, 160, 44, "CLEAR", false);
+  chip(472, 364, 300, 44, "FIND", true);
+}
+
+void placeAppend(char ch) {
+  int L = (int)strlen(placeQ);
+  if (L >= 24) return;
+  placeQ[L] = ch;
+  placeQ[L + 1] = 0;
+}
+
+void tapPlace(int x, int y) {
+  if (nZipHits) {
+    for (int i = 0; i < nZipHits && i < 4; i++) {
+      if (hit(x, y, 40, 150 + i * 52, 560, 194 + i * 52)) {
+        strlcpy(homeIcao, zipHits[i].icao, sizeof(homeIcao));
+        homeLat = zipHits[i].lat;
+        homeLon = zipHits[i].lon;
+        lastPassAt = 0;
+        applyHomeTz();
+        savePrefs();
+        geoEdit = 0;
+        nZipHits = 0;
+        drawSettings();
+        return;
+      }
+    }
+    if (hit(x, y, 580, 150, 760, 194)) {
+      nZipHits = 0;
+      placeMsg[0] = 0;
+      drawPlacePad();
+      return;
+    }
+    if (hit(x, y, 580, 202, 760, 246)) {
+      placeQ[0] = 0;
+      placeMsg[0] = 0;
+      nZipHits = 0;
+      drawPlacePad();
+    }
+    return;
+  }
+  const char *rows = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  for (int i = 0; i < 26; i++) {
+    int col = i % 9, row = i / 9;
+    int x0 = 16 + col * 86, y0 = 148 + row * 52;
+    if (hit(x, y, x0, y0, x0 + 78, y0 + 44)) {
+      placeAppend(rows[i]);
+      drawPlacePad();
+      return;
+    }
+  }
+  for (int i = 0; i < 10; i++) {
+    int x0 = 16 + i * 56;
+    if (hit(x, y, x0, 312, x0 + 50, 352)) {
+      placeAppend((char)('0' + i));
+      drawPlacePad();
+      return;
+    }
+  }
+  if (hit(x, y, 16, 364, 156, 408)) {
+    placeAppend(' ');
+    drawPlacePad();
+    return;
+  }
+  if (hit(x, y, 168, 364, 288, 408)) {
+    int L = (int)strlen(placeQ);
+    if (L) placeQ[L - 1] = 0;
+    drawPlacePad();
+    return;
+  }
+  if (hit(x, y, 300, 364, 460, 408)) {
+    placeQ[0] = 0;
+    placeMsg[0] = 0;
+    nZipHits = 0;
+    drawPlacePad();
+    return;
+  }
+  if (hit(x, y, 472, 364, 772, 408)) {
+    strlcpy(placeMsg, "looking", sizeof(placeMsg));
+    nZipHits = 0;
+    drawPlacePad();
+    askNet(NET_FIND);
+  }
 }
 
 void openGeo(int which) {
@@ -5589,6 +6474,12 @@ void paintPage(int pg) {
   else if (pg == PG_SETTINGS) drawSettings();
   else if (pg == PG_ABOUT) drawAbout();
   else if (pg == PG_WIFI) openWifi();
+  else if (pg == PG_QUAKES) {
+    drawQuakes();
+    if (wifiLinked() && (!lastQuake || millis() - lastQuake > 600000UL)) askNet(NET_QUAKE);
+  } else if (pg == PG_QUSA) drawQuakeUsa();
+  else if (pg == PG_QWORLD) drawQuakeWorld();
+  else if (pg == PG_QFACT) drawQuakeFact();
   else drawScope();
 }
 
@@ -5621,6 +6512,7 @@ void goHome() {
   }
   wifiOk = wifiLinked();
   drawScope();
+  if (wifiOk && (!lastQuake || millis() - lastQuake > 600000UL)) askNet(NET_QUAKE);
   if (wifiOk && !mapOk) askNet(NET_MAP);
   else if (wifiOk && millis() - lastFetch > 8000UL) {
     lastFetch = millis();
@@ -5664,15 +6556,12 @@ int planeAt(int x, int y) {
 
 bool bumpZoom(int dir) {
   int step = (rangeNm >= 25) ? 10 : 5;
-  int n = constrain(rangeNm + dir * step, 5, 60);
+  int n = constrain(rangeNm + dir * step, 5, RANGE_MAX);
   if (n == rangeNm) return false;
   rangeNm = n;
   saveRange();
   requestZoomRefresh();
-  if (page == PG_SCOPE) {
-    drawZoomBar();
-    drawScope();
-  }
+  if (page == PG_SCOPE) drawZoomBar();
   return true;
 }
 
@@ -5763,7 +6652,8 @@ void onTap(int x, int y) {
       drawSettings();
       return;
     }
-    tapGeo(x, y);
+    if (geoEdit == 3) tapPlace(x, y);
+    else tapGeo(x, y);
     return;
   }
   if (page != PG_SCOPE && page != PG_WIFI && hit(x, y, 652, 8, 792, 44)) {
@@ -5780,6 +6670,30 @@ void onTap(int x, int y) {
   }
   if (page == PG_ABOUT) {
     tapAbout(x, y);
+    return;
+  }
+  if (page == PG_QUAKES || page == PG_QUSA || page == PG_QWORLD) {
+    if (page == PG_QUAKES) {
+      if (hit(x, y, 200, 52, 340, 92)) { openPage(PG_QUSA); return; }
+      if (hit(x, y, 360, 52, 530, 92)) { openPage(PG_QWORLD); return; }
+      if (y >= 128 && nQuakes) {
+        int i = (y - 128) / 52;
+        if (i >= 0 && i < nQuakes && y < 128 + i * 52 + 46) {
+          qPick = i;
+          openPage(PG_QFACT);
+        }
+      }
+    } else if (page == PG_QUSA) {
+      if (hit(x, y, 160, 52, 280, 92)) { openPage(PG_QUAKES); return; }
+      if (hit(x, y, 300, 52, 450, 92)) { openPage(PG_QWORLD); return; }
+      int q = dotAt(x, y);
+      if (q >= 0) { qPick = q; openPage(PG_QFACT); }
+    } else {
+      if (hit(x, y, 160, 52, 280, 92)) { openPage(PG_QUAKES); return; }
+      if (hit(x, y, 300, 52, 420, 92)) { openPage(PG_QUSA); return; }
+      int q = dotAt(x, y);
+      if (q >= 0) { qPick = q; openPage(PG_QFACT); }
+    }
     return;
   }
   if (page == PG_SKY) {
@@ -5808,17 +6722,27 @@ void onTap(int x, int y) {
     return;
   }
   if (page == PG_SCOPE) {
+    int hq = homeQuake();
+    if (hq >= 0 && hit(x, y, 90, 48, 650, 84)) {
+      quakeHomeMute = quakes[hq].when;
+      savePrefs();
+      qPick = hq;
+      openPage(PG_QFACT);
+      return;
+    }
     if (y >= ZOOM_Y && y < MENU_Y) {
       if (x < 176) bumpZoom(1);
       else if (x > PW - 176) bumpZoom(-1);
       return;
     }
     if (y >= MENU_Y) {
-      int b = x / (PW / 5);
+      int b = x / (PW / 6);
+      if (b > 5) b = 5;
       if (b == 0) openPage(PG_WX);
       else if (b == 1) openPage(PG_LIST);
       else if (b == 2) openPage(PG_FIELD);
       else if (b == 3) openPage(PG_SKY);
+      else if (b == 4) openPage(PG_QUAKES);
       else {
         setPane = 1;
         openPage(PG_SETTINGS);
@@ -6047,6 +6971,10 @@ void loop() {
   if (zoomNeed && millis() - zoomNeed > 900UL) {
     zoomNeed = 0;
     lastFetch = millis();
+    if (mapOn && (mapNm <= 0 || mapNm != mapSpanNm())) {
+      lastMapTry = millis();
+      askNet(NET_MAP);
+    }
     askNet(NET_PLANES);
   } else if (page == PG_DETAIL && selected >= 0 && selected < nPlanes &&
              !haveTowns(planes[selected]) && !planes[selected].origCity[0] && factsTries < 2 &&
@@ -6088,6 +7016,13 @@ void loop() {
     askNet(NET_MAP);
   }
   if (stormOn && mapOn && mapOk && !zoomNeed && millis() - lastStorm > 300000UL) askNet(NET_STORM);
+  if (page == PG_SCOPE && wifiLinked() && (!lastQuake || millis() - lastQuake > 600000UL))
+    askNet(NET_QUAKE);
+  if ((page == PG_QUAKES || page == PG_QUSA || page == PG_QWORLD || page == PG_QFACT) &&
+      wifiLinked() && lastQuake && millis() - lastQuake > 600000UL)
+    askNet(NET_QUAKE);
+  if (page == PG_QUSA && !usaFb && !usaTried && !netBusy) drawQuakeUsa();
+  if (page == PG_QWORLD && !worldFb && !worldTried && !netBusy) drawQuakeWorld();
   if (page == PG_ISS && !issMapOk && !zoomNeed && millis() - lastIssMapTry > 8000UL) {
     lastIssMapTry = millis();
     askNet(NET_ISS_MAP);
