@@ -5700,10 +5700,8 @@ void boardIoBegin() {
   ch422Bit(EXIO_TP_RST, true);
   delay(50);
   pinMode(TOUCH_INT, INPUT);
-  ch422Bit(EXIO_LCD_RST, false);
-  delay(20);
-  ch422Bit(EXIO_LCD_RST, true);
-  delay(120);
+  lcdResetPulse();
+  lcdResetPulse();
 }
 
 void applyBl() {
@@ -6509,6 +6507,8 @@ void goHome() {
     uint32_t t0 = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) delay(50);
     wifiOk = wifiLinked();
+    lcdResetPulse();
+    lcdResetPulse();
   }
   wifiOk = wifiLinked();
   drawScope();
@@ -6861,6 +6861,9 @@ void connectWifi() {
   loadPrefs();
   if (wifiSsid[0] == 0) {
     openWifi();
+    lcdResetPulse();
+    lcdResetPulse();
+    drawWifi();
     return;
   }
 
@@ -6875,6 +6878,8 @@ void connectWifi() {
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) delay(50);
   wifiOk = wifiLinked();
   if (!wifiOk) {
+    lcdResetPulse();
+    lcdResetPulse();
     drawScope();
     return;
   }
@@ -6885,6 +6890,8 @@ void connectWifi() {
   lastMapTry = 0;
   lastWx = 0;
   lastLaunch = 0;
+  lcdResetPulse();
+  lcdResetPulse();
   drawScope();
   askNet(NET_WX);
   askNet(NET_PLANES);
